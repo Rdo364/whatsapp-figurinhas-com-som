@@ -97,3 +97,52 @@ export function inspectWebp(data: Buffer): WebpInfo {
   if (!animated && !frames) frames = 1;
   return { width, height, animated, frames, durationMs };
 }
+
+export type AnimationFrame = {
+  x: number; y: number; width: number; height: number; durationMs: number;
+  /** `true` = apaga a área do quadro antes do próximo (descarte para o fundo). */
+  dispose: boolean;
+  /** `true` = mistura com o que já estava (alfa); `false` = substitui a área. */
+  blend: boolean;
+  /** O quadro como um arquivo WebP completo e independente. */
+  webp: Buffer;
+};
+
+/** Separa os quadros de um WebP animado, cada um como um WebP comum, mais as posições e tempos. */
+export function extractAnimationFrames(data: Buffer): AnimationFrame[] {
+  inspectWebp(data); // valida a estrutura
+  const frames: AnimationFrame[] = [];
+  let offset = 12;
+  while (offset + 8 <= data.length) {
+    const type = data.toString('ascii', offset, offset + 4);
+    const size = data.readUInt32LE(offset + 4);
+    const body = offset + 8;
+    if (type === 'ANMF') {
+      const width = data.readUIntLE(body + 6, 3) + 1, height = data.readUIntLE(body + 9, 3) + 1;
+      const flags = data[body + 15]!;
+      const payload = data.subarray(body + 16, body + size);
+      // Se o quadro tem canal alfa separado (ALPH), o WebP independente precisa de um VP8X avisando.
+      const hasAlph = payload.toString('ascii', 0, 4) === 'ALPH';
+      const parts: Buffer[] = [Buffer.from('WEBP', 'ascii')];
+      if (hasAlph) {
+        const vp8x = Buffer.alloc(10);
+        vp8x[0] = 0x10;
+        vp8x.writeUIntLE(width - 1, 4, 3);
+        vp8x.writeUIntLE(height - 1, 7, 3);
+        parts.push(chunk('VP8X', vp8x));
+      }
+      parts.push(Buffer.from(payload));
+      const riff = Buffer.alloc(8);
+      riff.write('RIFF', 0, 'ascii');
+      riff.writeUInt32LE(parts.reduce((n, p) => n + p.length, 0), 4);
+      frames.push({
+        x: data.readUIntLE(body, 3) * 2, y: data.readUIntLE(body + 3, 3) * 2, width, height,
+        durationMs: data.readUIntLE(body + 12, 3),
+        dispose: (flags & 0x01) !== 0, blend: (flags & 0x02) === 0,
+        webp: Buffer.concat([riff, ...parts]),
+      });
+    }
+    offset = body + size + (size % 2);
+  }
+  return frames;
+}

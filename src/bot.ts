@@ -5,12 +5,18 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
-import { findMedia, HELP_TEXT, messageText, parseCommand, parseFit, type Command, type MediaSource } from './commands.js';
-import { createAnimatedSticker, createStaticSticker, MAX_INPUT_BYTES, type StickerResult } from './convert.js';
+import {
+  findAudioSource, findMedia, findOwnImage, findQuote, findQuotedAudio, findQuotedSticker, findReplyAuthor, HELP_TEXT, messageText,
+  parseCommand, parseEdit, parseFakeQuote, parseFit, parseQuoteArgs,
+  type Command, type FileSource, type QuoteSource,
+} from './commands.js';
+import { createAnimatedSticker, createStaticSticker, createStillVideo, MAX_INPUT_BYTES, type FitMode, type StickerResult } from './convert.js';
 import { checkTools, ConversionError, ToolError } from './ffmpeg.js';
+import { createQuoteImage } from './quote.js';
 import { JobQueue, TimeoutError } from './queue.js';
 import { markConnected, setQr, startQrPage } from './qr-page.js';
 import { sendSoundSticker } from './sound-sticker.js';
+import { mediaToMp3, stickerToImage, stickerToVideo } from './tools.js';
 
 // ---------------------------------------------------------------- configuração (.env)
 const AUTH_DIR = process.env.AUTH_DIR || './sessao';
@@ -34,6 +40,49 @@ const log = (...parts: unknown[]) => console.log(`[${new Date().toLocaleTimeStri
 const logError = (...parts: unknown[]) => console.error(`[${new Date().toLocaleTimeString('pt-BR')}]`, ...parts);
 
 const queue = new JobQueue(MAX_PENDING, 3 * 60_000, error => logError('Pedido interrompido:', error));
+
+/** Nomes de perfil vistos nas mensagens recebidas (jid → nome), usados no !quote. */
+const names = new Map<string, string>();
+function rememberName(message: WAMessage): void {
+  if (message.key.fromMe || !message.pushName) return;
+  for (const jid of [message.key.participant, message.key.participantAlt, message.key.remoteJid, message.key.remoteJidAlt]) {
+    if (jid && !jid.endsWith('@g.us')) names.set(jid, message.pushName);
+  }
+  if (names.size > 5000) names.delete(names.keys().next().value!);
+}
+
+/** Últimas mensagens de texto de cada chat (só desde que o bot ligou), para o `!q 3` juntar mensagens seguidas. */
+type Recent = { id: string; authors: string[]; text: string };
+const recent = new Map<string, Recent[]>();
+function rememberText(message: WAMessage): void {
+  const chat = message.key.remoteJid, id = message.key.id;
+  if (!chat || !id) return;
+  const text = messageText(normalizeMessageContent(message.message));
+  if (!text || text.startsWith('!')) return; // comandos do bot não entram no quote
+  const jids = message.key.fromMe ? [socket?.user?.id] : [message.key.participant, message.key.participantAlt, chat];
+  const authors = jids.map(jid => (jid ? jidDecode(jid)?.user : undefined)).filter((user): user is string => !!user);
+  if (!authors.length) return;
+  const list = recent.get(chat) ?? [];
+  if (list.some(item => item.id === id)) return;
+  list.push({ id, authors, text });
+  if (list.length > 60) list.shift();
+  recent.delete(chat);
+  recent.set(chat, list);
+  if (recent.size > 300) recent.delete(recent.keys().next().value!);
+}
+
+/** A mensagem respondida e as anteriores seguidas da mesma pessoa, até `count`, juntas em ordem. */
+function recentRun(chat: string, id: string | undefined, count: number): string[] {
+  const list = recent.get(chat);
+  const end = id ? list?.findIndex(item => item.id === id) ?? -1 : -1;
+  if (!list || end < 0) return [];
+  const texts: string[] = [];
+  for (let i = end; i >= 0 && texts.length < count; i--) {
+    if (!list[i]!.authors.some(author => list[end]!.authors.includes(author))) break;
+    texts.unshift(list[i]!.text);
+  }
+  return texts;
+}
 
 // ---------------------------------------------------------------- utilidades
 
@@ -102,12 +151,12 @@ async function download(source: WAMessage): Promise<Buffer> {
 }
 
 /** Texto amigável para cada tipo de falha. */
-function friendlyError(error: unknown): string {
-  if (error instanceof ConversionError) return `Não consegui criar a figurinha: ${error.message}`;
-  if (error instanceof DownloadError) return 'Não consegui baixar o arquivo do WhatsApp (ele pode ter expirado). Reenvie o vídeo e tente de novo.';
+function friendlyError(error: unknown, kind: 'sticker' | 'convert' = 'sticker'): string {
+  if (error instanceof ConversionError) return kind === 'convert' ? `Não consegui converter: ${error.message}` : `Não consegui criar a figurinha: ${error.message}`;
+  if (error instanceof DownloadError) return 'Não consegui baixar o arquivo do WhatsApp (ele pode ter expirado). Reenvie o arquivo e tente de novo.';
   if (error instanceof TimeoutError) return 'Demorou demais para processar. Tente um vídeo mais curto ou mais leve.';
   if (error instanceof ToolError && /não foi encontrado/.test(error.message)) return 'O bot está sem o FFmpeg instalado. Avise quem cuida dele.';
-  return 'Algo deu errado ao criar a figurinha. Tente de novo ou com outro arquivo.';
+  return kind === 'convert' ? 'Algo deu errado na conversão. Tente de novo ou com outro arquivo.' : 'Algo deu errado ao criar a figurinha. Tente de novo ou com outro arquivo.';
 }
 
 // ---------------------------------------------------------------- pedidos
@@ -118,8 +167,8 @@ async function sendPlainSticker(message: WAMessage, result: StickerResult): Prom
 }
 
 /** Tenta a figurinha com som; devolve um aviso se precisou cair para a versão sem som. */
-async function trySoundSticker(message: WAMessage, media: MediaSource, result: StickerResult): Promise<{ sent: boolean; notice?: string }> {
-  if (!result.hasAudio) return { sent: false, notice: media.gif ? 'GIF não tem som, então mandei sem som.' : 'Esse vídeo não tem áudio, então mandei sem som.' };
+async function trySoundSticker(message: WAMessage, gif: boolean, result: StickerResult): Promise<{ sent: boolean; notice?: string }> {
+  if (!result.hasAudio) return { sent: false, notice: gif ? 'GIF não tem som, então mandei sem som.' : 'Esse vídeo não tem áudio, então mandei sem som.' };
   if (result.audioSilent) return { sent: false, notice: 'O áudio desse vídeo está mudo, então mandei sem som.' };
   if (!result.audio) {
     logError('Falha ao extrair o áudio:', result.audioError);
@@ -135,13 +184,188 @@ async function trySoundSticker(message: WAMessage, media: MediaSource, result: S
   }
 }
 
+/** Foto de perfil de quem escreveu a mensagem (vazio se a pessoa não tem foto ou a deixou privada). */
+async function fetchAvatar(jid: string): Promise<Buffer | undefined> {
+  try {
+    const url = await socket.profilePictureUrl(jid, 'image');
+    if (!url) return undefined;
+    const response = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+    return response.ok ? Buffer.from(await response.arrayBuffer()) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Manda o quote pronto: como imagem ou como figurinha (esticada ou inteira). */
+async function sendQuote(message: WAMessage, image: Buffer, sticker: boolean, fit: FitMode): Promise<void> {
+  if (sticker) {
+    const result = await createStaticSticker(image, fit, STICKER_META);
+    await sendPlainSticker(message, result);
+  } else {
+    await retryOnce(() => socket.sendMessage(message.key.remoteJid!, { image, mimetype: 'image/png' }, { quoted: message }), 'Envio do quote');
+  }
+}
+
+/** Baixa a foto da mensagem citada; se falhar, o quote sai sem a miniatura. */
+async function quotePhoto(quote: QuoteSource): Promise<Buffer | undefined> {
+  if (!quote.image || quote.image.fileLength > MAX_INPUT_BYTES) return undefined;
+  return download(quote.image.message).catch(error => { logError('Foto do quote indisponível:', error instanceof Error ? error.message : error); return undefined; });
+}
+
+async function handleQuote(message: WAMessage, text: string): Promise<void> {
+  const quote = findQuote(message);
+  if (!quote) {
+    await reply(message, 'Responda a uma mensagem com *!quote* para eu transformar em imagem.\nOpções: *!qs* (figurinha), *!q Nome* (nome livre), *!q 3* (junta 3 mensagens) ou *!qf Nome | Mensagem* (quote falso).');
+    return;
+  }
+  const { sticker, fit, name: customName, count } = parseQuoteArgs(text);
+  const started = performance.now();
+  await react(message, '⏳');
+  try {
+    const jid = quote.author ?? message.key.remoteJid!;
+    const mine = jidDecode(jid)?.user === jidDecode(socket.user?.id ?? '')?.user;
+    // Prioridade: nome digitado no comando > nome de perfil visto > nome do bot > Anônimo.
+    const name = customName ?? names.get(jid) ?? (mine ? socket.user?.name : undefined) ?? 'Anônimo';
+
+    let body = quote.text;
+    let notice: string | undefined;
+    if (count > 1) {
+      const run = recentRun(message.key.remoteJid!, quote.id, count);
+      if (run.length > 1) body = run.join('\n');
+      if (run.length < count) notice = run.length > 1
+        ? `Só achei ${run.length} mensagens seguidas dessa pessoa (o bot só enxerga o que chegou depois que ligou).`
+        : 'Não achei outras mensagens seguidas dessa pessoa (o bot só enxerga o que chegou depois que ligou), então usei só essa.';
+    }
+    const [avatar, photo] = await Promise.all([fetchAvatar(jid), quotePhoto(quote)]);
+    const image = await createQuoteImage({ text: body, name, avatar, photo });
+    await sendQuote(message, image, sticker, fit);
+    await react(message, '✅');
+    if (notice) await reply(message, notice);
+    log(`!quote ${sticker ? `figurinha ${fit}` : 'imagem'} ok em ${((performance.now() - started) / 1000).toFixed(1)} s${avatar ? '' : ' (sem foto)'}` +
+      `${photo ? ' (com foto)' : ''}${customName ? ' (nome livre)' : ''}${count > 1 ? ` (x${count})` : ''}`);
+  } catch (error) {
+    logError(`!quote falhou em ${((performance.now() - started) / 1000).toFixed(1)} s:`, error);
+    await react(message, '❌');
+    await reply(message, 'Não consegui criar o quote. Tente de novo com outra mensagem.');
+  }
+}
+
+/** `!qf Nome | Mensagem`: quote sem precisar responder a nada (se responder a alguém, usa a foto dessa pessoa). */
+async function handleFakeQuote(message: WAMessage, text: string): Promise<void> {
+  const fake = parseFakeQuote(text);
+  if (!fake) {
+    await reply(message, 'Use assim: *!qf Nome | Mensagem* (imagem) ou *!qfs Nome | Mensagem* (figurinha).\nExemplo: !qf Maria Souza | Hoje eu não vou trabalhar\nSe responder a alguém, o quote usa a foto dessa pessoa.');
+    return;
+  }
+  const started = performance.now();
+  await react(message, '⏳');
+  try {
+    const author = findReplyAuthor(message);
+    const avatar = author ? await fetchAvatar(author) : undefined;
+    const image = await createQuoteImage({ text: fake.body, name: fake.name, avatar });
+    await sendQuote(message, image, fake.sticker, fake.fit);
+    await react(message, '✅');
+    log(`!qf ${fake.sticker ? `figurinha ${fake.fit}` : 'imagem'} ok em ${((performance.now() - started) / 1000).toFixed(1)} s${avatar ? ' (com foto)' : ''}`);
+  } catch (error) {
+    logError(`!qf falhou em ${((performance.now() - started) / 1000).toFixed(1)} s:`, error);
+    await react(message, '❌');
+    await reply(message, 'Não consegui criar o quote. Tente de novo.');
+  }
+}
+
+/** `!toimg`, `!tovid`, `!toaudio`: o caminho de volta. */
+async function handleConvert(command: 'toimg' | 'tovid' | 'toaudio', message: WAMessage, text: string): Promise<void> {
+  const typed = text.split(/\s+/, 1)[0]?.toLowerCase() || `!${command}`;
+  const source: FileSource | undefined = command === 'toaudio' ? findAudioSource(message) : findQuotedSticker(message);
+  if (!source) {
+    await reply(message, command === 'toaudio'
+      ? `Responda a um vídeo ou áudio com *${typed}* para eu extrair o MP3.`
+      : `Responda a uma figurinha${command === 'tovid' ? ' animada' : ''} com *${typed}*.\n(Figurinhas com som ainda não funcionam nesse comando.)`);
+    return;
+  }
+  if (source.fileLength > MAX_INPUT_BYTES) { await reply(message, 'Esse arquivo passa de 16 MB.'); return; }
+  const started = performance.now();
+  await react(message, '⏳');
+  try {
+    const input = await download(source.message);
+    const jid = message.key.remoteJid!;
+    if (command === 'toimg') {
+      const image = await stickerToImage(input);
+      await retryOnce(() => socket.sendMessage(jid, { image, mimetype: 'image/png' }, { quoted: message }), 'Envio da imagem');
+    } else if (command === 'tovid') {
+      const video = await stickerToVideo(input);
+      await retryOnce(() => socket.sendMessage(jid, { video, mimetype: 'video/mp4', gifPlayback: true }, { quoted: message }), 'Envio do vídeo');
+    } else {
+      const audio = await mediaToMp3(input);
+      await retryOnce(() => socket.sendMessage(jid, { audio, mimetype: 'audio/mpeg' }, { quoted: message }), 'Envio do MP3');
+    }
+    await react(message, '✅');
+    log(`!${command} ok em ${((performance.now() - started) / 1000).toFixed(1)} s`);
+  } catch (error) {
+    logError(`!${command} falhou em ${((performance.now() - started) / 1000).toFixed(1)} s:`, error);
+    await react(message, '❌');
+    await reply(message, friendlyError(error, 'convert'));
+  }
+}
+
+/** Envia a figurinha animada (com som, se pedido e possível) e avisa o que mudou. Devolve se saiu com som. */
+async function deliverAnimated(message: WAMessage, result: StickerResult, wantSound: boolean, gif: boolean): Promise<boolean> {
+  const notices: string[] = [];
+  if (result.trimmed) notices.push('A figurinha tem no máximo 10 segundos, então usei só o começo do trecho.');
+  let withSound = false;
+  if (wantSound) {
+    const sound = await trySoundSticker(message, gif, result);
+    withSound = sound.sent;
+    if (sound.notice) notices.push(sound.notice);
+  }
+  if (!withSound) await sendPlainSticker(message, result);
+  await react(message, withSound ? '🔊' : '✅');
+  if (notices.length) await reply(message, notices.join('\n'));
+  return withSound;
+}
+
+/** Foto (na própria mensagem) + áudio (respondido) → figurinha que toca o áudio. */
+async function handlePhotoAudio(message: WAMessage, text: string, photo: FileSource, audio: FileSource): Promise<void> {
+  if (photo.fileLength > MAX_INPUT_BYTES || audio.fileLength > MAX_INPUT_BYTES) { await reply(message, 'Esse arquivo passa de 16 MB.'); return; }
+  const started = performance.now();
+  await react(message, '⏳');
+  try {
+    const [image, sound] = await Promise.all([download(photo.message), download(audio.message)]);
+    const video = await createStillVideo(image, sound);
+    const fit = parseFit(text);
+    const result = await createAnimatedSticker(video, { fit, meta: STICKER_META, withAudio: true, still: true, edit: parseEdit(text) });
+    const withSound = await deliverAnimated(message, result, true, false);
+    log(`!som foto+áudio [${fit}] ${withSound ? 'com som' : 'sem som'} ok em ${((performance.now() - started) / 1000).toFixed(1)} s (${Math.round(result.sticker.length / 1024)} KB)`);
+  } catch (error) {
+    logError(`!som foto+áudio falhou em ${((performance.now() - started) / 1000).toFixed(1)} s:`, error);
+    await react(message, '❌');
+    await reply(message, friendlyError(error));
+  }
+}
+
 async function handle(command: Command, text: string, message: WAMessage): Promise<void> {
   if (command === 'ajuda') { await reply(message, HELP_TEXT); return; }
+  if (command === 'quote') { await handleQuote(message, text); return; }
+  if (command === 'quotefalso') { await handleFakeQuote(message, text); return; }
+  if (command === 'toimg' || command === 'tovid' || command === 'toaudio') { await handleConvert(command, message, text); return; }
+
+  // Foto + áudio: a foto vem na própria mensagem (com a legenda !som) e o áudio é o que foi respondido.
+  if (command === 'som') {
+    const audio = findQuotedAudio(message), photo = findOwnImage(message);
+    if (audio && photo) { await handlePhotoAudio(message, text, photo, audio); return; }
+    if (audio && !findMedia(message)) {
+      await reply(message, 'Para juntar com o áudio, responda ao áudio mandando uma *foto* com a legenda *!som*.');
+      return;
+    }
+  }
+
   const media = findMedia(message);
   if (!media) {
+    // Mostra o comando que a pessoa digitou (ex.: !somesticado), e não só a forma básica.
+    const typed = text.split(/\s+/, 1)[0]?.toLowerCase() || `!${command}`;
     await reply(message, command === 'som'
-      ? 'Mande um vídeo com a legenda *!som* ou responda a um vídeo com *!som*.'
-      : 'Mande uma foto, vídeo ou GIF com a legenda *!fig* ou responda a um deles com *!fig*.');
+      ? `Mande um vídeo com a legenda *${typed}* ou responda a um vídeo com *${typed}*.\nTambém dá para responder a um áudio mandando uma foto com a legenda *${typed}*.`
+      : `Mande uma foto, vídeo ou GIF com a legenda *${typed}* ou responda a um deles com *${typed}*.`);
     return;
   }
   if (media.fileLength > MAX_INPUT_BYTES) { await reply(message, 'Esse arquivo passa de 16 MB. Corte o vídeo ou mande um menor.'); return; }
@@ -155,29 +379,18 @@ async function handle(command: Command, text: string, message: WAMessage): Promi
     if (media.kind === 'image') {
       const result = await createStaticSticker(input, fit, STICKER_META);
       await sendPlainSticker(message, result);
-      if (command === 'som') await reply(message, 'Foto não tem som 🙂 Mandei uma figurinha comum.');
+      if (command === 'som') await reply(message, 'Foto não tem som 🙂 Mandei uma figurinha comum.\n(Para uma foto tocar um áudio: responda ao áudio com a foto e a legenda !som.)');
       await react(message, '✅');
-      log(`!${command} foto ok em ${((performance.now() - started) / 1000).toFixed(1)} s`);
+      log(`!${command} foto [${fit}] ok em ${((performance.now() - started) / 1000).toFixed(1)} s`);
       return;
     }
 
     const result = await createAnimatedSticker(input, {
-      fit, meta: STICKER_META, withAudio: command === 'som',
+      fit, meta: STICKER_META, withAudio: command === 'som', edit: parseEdit(text),
       onStep: DEBUG ? (step, ms) => steps.push(`${step} ${Math.round(ms)}ms`) : undefined,
     });
-    const notices: string[] = [];
-    if (result.trimmed) notices.push('Usei só os primeiros 10 segundos.');
-
-    let withSound = false;
-    if (command === 'som') {
-      const sound = await trySoundSticker(message, media, result);
-      withSound = sound.sent;
-      if (sound.notice) notices.push(sound.notice);
-    }
-    if (!withSound) await sendPlainSticker(message, result);
-    await react(message, withSound ? '🔊' : '✅');
-    if (notices.length) await reply(message, notices.join('\n'));
-    log(`!${command} ${withSound ? 'com som' : 'sem som'} ok em ${((performance.now() - started) / 1000).toFixed(1)} s` +
+    const withSound = await deliverAnimated(message, result, command === 'som', media.gif);
+    log(`!${command} [${fit}] ${withSound ? 'com som' : 'sem som'} ok em ${((performance.now() - started) / 1000).toFixed(1)} s` +
       ` (${Math.round(result.sticker.length / 1024)} KB)${steps.length ? ` — ${steps.join(', ')}` : ''}`);
   } catch (error) {
     logError(`!${command} falhou em ${((performance.now() - started) / 1000).toFixed(1)} s:`, error);
@@ -230,7 +443,7 @@ async function connect(): Promise<void> {
     if (connection === 'open') {
       reconnectAttempt = 0;
       markConnected();
-      log(`Bot conectado. Comandos: !som, !fig, !ajuda. ${ALLOWED.size ? `Liberado para ${ALLOWED.size} número(s).` : 'Liberado para todos.'}`);
+      log(`Bot conectado. Comandos: !som, !somesticado, !fig, !figesticada, !quote, !qs, !qf, !toimg, !tovid, !toaudio, !ajuda. ${ALLOWED.size ? `Liberado para ${ALLOWED.size} número(s).` : 'Liberado para todos.'}`);
     }
     if (connection === 'close' && !stopping && socket === current) {
       const status = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
@@ -254,6 +467,8 @@ async function connect(): Promise<void> {
   });
   current.ev.on('messages.upsert', ({ messages, type }) => {
     for (const message of messages) {
+      rememberName(message);
+      rememberText(message);
       if (DEBUG) logArrival(type, message);
       if (type !== 'notify' && type !== 'append') continue;
       onMessage(message).catch(error => logError('Erro ao ler mensagem:', error));
