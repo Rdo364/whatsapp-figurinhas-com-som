@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/coelhobugado/whatsapp-figurinhas-com-som/actions/workflows/test.yml"><img src="https://github.com/coelhobugado/whatsapp-figurinhas-com-som/actions/workflows/test.yml/badge.svg" alt="testes"></a>
+  <a href="https://github.com/Rdo364/whatsapp-figurinhas-com-som/actions/workflows/test.yml"><img src="https://github.com/Rdo364/whatsapp-figurinhas-com-som/actions/workflows/test.yml/badge.svg" alt="testes"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/licen%C3%A7a-MIT-green" alt="Licença MIT"></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A522.12-339933?logo=node.js&logoColor=white" alt="Node.js 22.12+">
   <img src="https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white" alt="TypeScript">
@@ -132,7 +132,7 @@ Responda a uma mensagem com:
 **Rodando**
 
 ```bash
-git clone https://github.com/coelhobugado/whatsapp-figurinhas-com-som.git
+git clone https://github.com/Rdo364/whatsapp-figurinhas-com-som.git
 cd whatsapp-figurinhas-com-som
 npm install
 cp .env.example .env      # no Windows: copy .env.example .env
@@ -303,4 +303,4 @@ Scan the QR code (terminal or http://localhost:3999) from **Settings › Linked 
 
 ## Licença
 
-[MIT](LICENSE) © 2026 Gabriel Fonseca Silva
+[MIT](LICENSE) © 2026 Gabriel Fonseca Silva (projeto original) e © 2026 rato3631w (alterações deste fork)
