@@ -1,7 +1,7 @@
 import { normalizeMessageContent, type proto, type WAMessage } from '@whiskeysockets/baileys';
 import { AUDIO_EFFECTS, type AudioEffect, type EditOptions, type FitMode } from './convert.js';
 
-export type Command = 'som' | 'figurinha' | 'quote' | 'quotefalso' | 'toimg' | 'tovid' | 'toaudio' | 'video' | 'audio' | 'ajuda';
+export type Command = 'som' | 'figurinha' | 'quote' | 'quotefalso' | 'toimg' | 'tovid' | 'toaudio' | 'video' | 'audio' | 'oficial' | 'ajuda';
 
 const ALIASES: Record<string, Command> = {
   '!som': 'som', '!fs': 'som', '!figsom': 'som',
@@ -16,7 +16,7 @@ const ALIASES: Record<string, Command> = {
   '!toaudio': 'toaudio', '!tomp3': 'toaudio', '!mp3': 'toaudio',
   '!video': 'video', '!vídeo': 'video', '!baixar': 'video',
   '!audio': 'audio', '!áudio': 'audio', '!baixaraudio': 'audio',
-  '!menu': 'ajuda', '!ajuda': 'ajuda', '!help': 'ajuda', '!comandos': 'ajuda',
+  '!oficial': 'oficial', '!menuoficial': 'oficial', '!menu': 'ajuda', '!ajuda': 'ajuda', '!help': 'ajuda', '!comandos': 'ajuda',
 };
 
 /** Comandos que já significam "esticar a imagem" (sem precisar de nada depois). */
@@ -81,7 +81,20 @@ export const HELP_TEXT = [
   '• Vídeo mandado como documento também vale',
   '• !tovid ainda não funciona com figurinha com som',
   '',
+  '🗂️ *!oficial* — menu simples do projeto original  _(!menuoficial)_',
   '❓ *!ajuda* — mostra este menu  _(!menu, !help, !comandos)_',
+].join('\n');
+
+/** Menu simples do projeto original (coelhobugado/whatsapp-figurinhas-com-som). */
+export const OFFICIAL_HELP_TEXT = [
+  '*Bot de figurinhas com som* 🔊',
+  '',
+  '*!som* — envie um vídeo com a legenda !som, ou responda a um vídeo com !som.',
+  '*!fig* — figurinha comum (sem som) de foto, vídeo ou GIF.',
+  '*!ajuda* — mostra esta mensagem.',
+  '',
+  'A figurinha preenche o quadrado cortando as sobras. Para manter a imagem inteira, use *!som inteiro* ou *!fig inteiro*.',
+  'Limites: usa os primeiros 10 segundos, arquivo de até 16 MB. Vídeos mandados como documento também valem.',
 ].join('\n');
 
 /** Texto ou legenda da mensagem, já sem os embrulhos (temporária, visualização única etc.). */

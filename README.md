@@ -129,6 +129,8 @@ Responda a uma mensagem com:
   - **Outros Linux**: `pipx install yt-dlp` (ou o binário da página do projeto)
 - Um número de WhatsApp para o bot (de preferência separado do seu).
 
+**Arch Linux, instalação automática:** na pasta do projeto, `bash instalar-arch.sh` instala os pacotes (git, Node.js, FFmpeg, yt-dlp, fontes), roda o `npm install`, cria o `.env` e compila o bot.
+
 **Rodando**
 
 ```bash

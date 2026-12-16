@@ -6,7 +6,7 @@ import makeWASocket, {
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
 import {
-  findAudioSource, findMedia, findOwnImage, findQuote, findQuotedAudio, findQuotedSticker, findReplyAuthor, findUrl, HELP_TEXT, messageText,
+  findAudioSource, findMedia, findOwnImage, findQuote, findQuotedAudio, findQuotedSticker, findReplyAuthor, findUrl, HELP_TEXT, messageText, OFFICIAL_HELP_TEXT,
   parseCommand, parseEdit, parseFakeQuote, parseFit, parseQuoteArgs,
   type Command, type FileSource, type QuoteSource,
 } from './commands.js';
@@ -17,6 +17,7 @@ import { createQuoteImage } from './quote.js';
 import { JobQueue, TimeoutError } from './queue.js';
 import { markConnected, setQr, startQrPage } from './qr-page.js';
 import { sendSoundSticker } from './sound-sticker.js';
+import { countRequest, printBanner, startTerminalMenu } from './terminal.js';
 import { mediaToMp3, stickerToImage, stickerToVideo } from './tools.js';
 
 // ---------------------------------------------------------------- configuração (.env)
@@ -36,6 +37,7 @@ let socket: WASocket;
 let reconnectAttempt = 0;
 let reconnectTimer: NodeJS.Timeout | undefined;
 let stopping = false;
+let connected = false;
 
 const log = (...parts: unknown[]) => console.log(`[${new Date().toLocaleTimeString('pt-BR')}]`, ...parts);
 const logError = (...parts: unknown[]) => console.error(`[${new Date().toLocaleTimeString('pt-BR')}]`, ...parts);
@@ -385,6 +387,7 @@ async function handleDownload(command: 'video' | 'audio', message: WAMessage, te
 
 async function handle(command: Command, text: string, message: WAMessage): Promise<void> {
   if (command === 'ajuda') { await reply(message, HELP_TEXT); return; }
+  if (command === 'oficial') { await reply(message, OFFICIAL_HELP_TEXT); return; }
   if (command === 'video' || command === 'audio') { await handleDownload(command, message, text); return; }
   if (command === 'quote') { await handleQuote(message, text); return; }
   if (command === 'quotefalso') { await handleFakeQuote(message, text); return; }
@@ -459,7 +462,7 @@ async function onMessage(message: WAMessage): Promise<void> {
   if (!(await allowed(message))) return;
 
   const owner = `${message.key.remoteJid}|${message.key.participant ?? ''}|${message.key.fromMe ? 'eu' : ''}`;
-  const result = queue.add(owner, () => handle(command, text, message));
+  const result = queue.add(owner, async () => { countRequest(command); await handle(command, text, message); });
   if (result.status === 'full') await reply(message, 'Estou com muitos pedidos agora. Tente de novo em um minuto.');
   else if (result.status === 'duplicate') await reply(message, 'Ainda estou fazendo seu pedido anterior. Espere ele chegar e mande de novo.');
   else if (result.position > 1) await reply(message, `Na fila: você é o ${result.position}º. Já já sai!`);
@@ -484,8 +487,10 @@ async function connect(): Promise<void> {
     if (connection === 'open') {
       reconnectAttempt = 0;
       markConnected();
-      log(`Bot conectado. Comandos: !som, !somesticado, !fig, !figesticada, !quote, !qs, !qf, !toimg, !tovid, !toaudio, !video, !audio, !ajuda. ${ALLOWED.size ? `Liberado para ${ALLOWED.size} número(s).` : 'Liberado para todos.'}`);
+      connected = true;
+      printBanner({ name: socket.user?.name, number: socket.user?.id ? jidDecode(socket.user.id)?.user : undefined, allowed: ALLOWED.size });
     }
+    if (connection === 'close') connected = false;
     if (connection === 'close' && !stopping && socket === current) {
       const status = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
       if (status === DisconnectReason.loggedOut) {
@@ -537,4 +542,27 @@ if (problems.length) {
   console.error('Instale um FFmpeg completo (ex.: https://www.gyan.dev/ffmpeg/builds/ no Windows, "apt install ffmpeg" no Linux, "brew install ffmpeg" no macOS).');
   process.exit(1);
 }
+startTerminalMenu({
+  helpText: HELP_TEXT,
+  officialHelpText: OFFICIAL_HELP_TEXT,
+  status: () => ({
+    connected,
+    name: socket?.user?.name,
+    number: socket?.user?.id ? jidDecode(socket.user.id)?.user : undefined,
+    queued: queue.size,
+    allowed: ALLOWED.size,
+  }),
+  config: () => [
+    ['Pasta da sessão', AUTH_DIR],
+    ['Página do QR', `http://localhost:${QR_PORT}`],
+    ['Números liberados', ALLOWED.size ? `${ALLOWED.size}` : 'todos'],
+    ['Nome do pacote', STICKER_META.packName || '—'],
+    ['Fila (máx. pendentes)', String(MAX_PENDING)],
+    ['Download (máx.)', `${DOWNLOAD_MAX_MINUTES} minutos`],
+    ['FFmpeg', process.env.FFMPEG_PATH || 'PATH'],
+    ['yt-dlp', process.env.YTDLP_PATH || 'PATH'],
+    ['Debug', DEBUG ? 'ligado' : 'desligado'],
+  ],
+  onExit: reason => { void shutdown(reason); },
+});
 await connect();
