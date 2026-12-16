@@ -1,7 +1,7 @@
 import { normalizeMessageContent, type proto, type WAMessage } from '@whiskeysockets/baileys';
 import { AUDIO_EFFECTS, type AudioEffect, type EditOptions, type FitMode } from './convert.js';
 
-export type Command = 'som' | 'figurinha' | 'quote' | 'quotefalso' | 'toimg' | 'tovid' | 'toaudio' | 'ajuda';
+export type Command = 'som' | 'figurinha' | 'quote' | 'quotefalso' | 'toimg' | 'tovid' | 'toaudio' | 'video' | 'audio' | 'ajuda';
 
 const ALIASES: Record<string, Command> = {
   '!som': 'som', '!fs': 'som', '!figsom': 'som',
@@ -14,6 +14,8 @@ const ALIASES: Record<string, Command> = {
   '!toimg': 'toimg', '!img': 'toimg',
   '!tovid': 'tovid', '!togif': 'tovid',
   '!toaudio': 'toaudio', '!tomp3': 'toaudio', '!mp3': 'toaudio',
+  '!video': 'video', '!vídeo': 'video', '!baixar': 'video',
+  '!audio': 'audio', '!áudio': 'audio', '!baixaraudio': 'audio',
   '!ajuda': 'ajuda', '!help': 'ajuda', '!comandos': 'ajuda',
 };
 
@@ -71,6 +73,14 @@ export const HELP_TEXT = [
   '▫️ *!toimg* — figurinha → imagem',
   '▫️ *!tovid* — figurinha animada → vídeo  _(ou !togif)_',
   '▫️ *!toaudio* — vídeo ou áudio → MP3  _(ou !tomp3)_',
+  '',
+  '━━━━━━━━━━━━━━━',
+  '⬇️ *BAIXAR POR LINK*',
+  '',
+  '▫️ *!video link* — baixa o vídeo  _(ou !baixar)_',
+  '▫️ *!audio link* — baixa só o áudio, em MP3',
+  '_Também dá para responder a uma mensagem que tenha o link._',
+  '_Vídeos de até 10 minutos, em qualidade 480p._',
   '',
   '━━━━━━━━━━━━━━━',
   '⚠️ *LIMITES*',
@@ -309,4 +319,9 @@ export function findAudioSource(message: WAMessage): FileSource | undefined {
   const quoted = quotedOf(message);
   const length = quoted && isAudioLike(quoted.content);
   return quoted && length !== undefined ? { message: quoted.ref, fileLength: length } : undefined;
+}
+
+/** Primeiro link http(s) encontrado no texto (para o `!video` e o `!audio`). */
+export function findUrl(text: string): string | undefined {
+  return /https?:\/\/[^\s<>"']+/i.exec(text)?.[0];
 }

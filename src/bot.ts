@@ -6,10 +6,11 @@ import makeWASocket, {
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
 import {
-  findAudioSource, findMedia, findOwnImage, findQuote, findQuotedAudio, findQuotedSticker, findReplyAuthor, HELP_TEXT, messageText,
+  findAudioSource, findMedia, findOwnImage, findQuote, findQuotedAudio, findQuotedSticker, findReplyAuthor, findUrl, HELP_TEXT, messageText,
   parseCommand, parseEdit, parseFakeQuote, parseFit, parseQuoteArgs,
   type Command, type FileSource, type QuoteSource,
 } from './commands.js';
+import { DOWNLOAD_MAX_MINUTES, downloadFromLink } from './download.js';
 import { createAnimatedSticker, createStaticSticker, createStillVideo, MAX_INPUT_BYTES, type FitMode, type StickerResult } from './convert.js';
 import { checkTools, ConversionError, ToolError } from './ffmpeg.js';
 import { createQuoteImage } from './quote.js';
@@ -39,7 +40,7 @@ let stopping = false;
 const log = (...parts: unknown[]) => console.log(`[${new Date().toLocaleTimeString('pt-BR')}]`, ...parts);
 const logError = (...parts: unknown[]) => console.error(`[${new Date().toLocaleTimeString('pt-BR')}]`, ...parts);
 
-const queue = new JobQueue(MAX_PENDING, 3 * 60_000, error => logError('Pedido interrompido:', error));
+const queue = new JobQueue(MAX_PENDING, 5 * 60_000, error => logError('Pedido interrompido:', error));
 
 /** Nomes de perfil vistos nas mensagens recebidas (jid → nome), usados no !quote. */
 const names = new Map<string, string>();
@@ -343,8 +344,48 @@ async function handlePhotoAudio(message: WAMessage, text: string, photo: FileSou
   }
 }
 
+/** Vídeos acima disso vão como documento (o WhatsApp recusa vídeos muito grandes). */
+const VIDEO_AS_DOCUMENT_ABOVE = 30 * 1024 * 1024;
+
+/** `!video link` e `!audio link`: baixa pelo yt-dlp (até 10 minutos) e manda de volta. */
+async function handleDownload(command: 'video' | 'audio', message: WAMessage, text: string): Promise<void> {
+  const typed = text.split(/\s+/, 1)[0]?.toLowerCase() || `!${command}`;
+  const url = findUrl(text) ?? findUrl(findQuote(message)?.text ?? '');
+  if (!url) {
+    await reply(message, `Mande o link junto: *${typed} https://...* (ou responda a uma mensagem que tenha o link).\nLimite: ${DOWNLOAD_MAX_MINUTES} minutos.`);
+    return;
+  }
+  const started = performance.now();
+  await react(message, '⏳');
+  try {
+    const result = await downloadFromLink(url, command);
+    const jid = message.key.remoteJid!;
+    if (command === 'audio') {
+      await retryOnce(() => socket.sendMessage(jid, { audio: result.file, mimetype: 'audio/mpeg' }, { quoted: message }), 'Envio do áudio');
+      await reply(message, `🎵 ${result.title}`);
+    } else if (result.file.length > VIDEO_AS_DOCUMENT_ABOVE) {
+      await retryOnce(() => socket.sendMessage(jid,
+        { document: result.file, mimetype: 'video/mp4', fileName: `${result.title}.mp4`, caption: result.title }, { quoted: message }), 'Envio do vídeo');
+    } else {
+      await retryOnce(() => socket.sendMessage(jid,
+        { video: result.file, mimetype: 'video/mp4', caption: result.title }, { quoted: message }), 'Envio do vídeo');
+    }
+    await react(message, '✅');
+    log(`!${command} ok em ${((performance.now() - started) / 1000).toFixed(1)} s (${(result.file.length / 1024 / 1024).toFixed(1)} MB)`);
+  } catch (error) {
+    logError(`!${command} falhou em ${((performance.now() - started) / 1000).toFixed(1)} s:`, error);
+    await react(message, '❌');
+    await reply(message,
+      error instanceof ConversionError ? `Não consegui baixar: ${error.message}`
+        : error instanceof ToolError && /não foi encontrado/.test(error.message) ? 'O bot está sem o yt-dlp instalado. Avise quem cuida dele.'
+          : error instanceof TimeoutError ? 'Demorou demais para baixar. Tente um vídeo mais curto.'
+            : 'Algo deu errado ao baixar. Tente de novo ou com outro link.');
+  }
+}
+
 async function handle(command: Command, text: string, message: WAMessage): Promise<void> {
   if (command === 'ajuda') { await reply(message, HELP_TEXT); return; }
+  if (command === 'video' || command === 'audio') { await handleDownload(command, message, text); return; }
   if (command === 'quote') { await handleQuote(message, text); return; }
   if (command === 'quotefalso') { await handleFakeQuote(message, text); return; }
   if (command === 'toimg' || command === 'tovid' || command === 'toaudio') { await handleConvert(command, message, text); return; }
@@ -443,7 +484,7 @@ async function connect(): Promise<void> {
     if (connection === 'open') {
       reconnectAttempt = 0;
       markConnected();
-      log(`Bot conectado. Comandos: !som, !somesticado, !fig, !figesticada, !quote, !qs, !qf, !toimg, !tovid, !toaudio, !ajuda. ${ALLOWED.size ? `Liberado para ${ALLOWED.size} número(s).` : 'Liberado para todos.'}`);
+      log(`Bot conectado. Comandos: !som, !somesticado, !fig, !figesticada, !quote, !qs, !qf, !toimg, !tovid, !toaudio, !video, !audio, !ajuda. ${ALLOWED.size ? `Liberado para ${ALLOWED.size} número(s).` : 'Liberado para todos.'}`);
     }
     if (connection === 'close' && !stopping && socket === current) {
       const status = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
